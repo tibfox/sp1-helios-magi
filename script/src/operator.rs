@@ -21,10 +21,17 @@ pub struct MagiZkProver {
     client: Arc<EnvProver>,
     lightclient_pk: Arc<EnvProvingKey>,
     storage_pk: Arc<EnvProvingKey>,
+    // W4 Cluster B CRIT #6 Site 5 + CRIT #23: the expected L1 chainId.
+    // Pinned at construction from the operator's config (commonly via
+    // `Network::from_chain_id` inverse). Cached so we never re-read a
+    // potentially compromised env var mid-loop; on every
+    // get_finality_update call we re-verify the upstream RPC still
+    // reports this same chainId (CRIT #23 runtime probe).
+    chain_id: u64,
 }
 
 impl MagiZkProver {
-    pub async fn new() -> Self {
+    pub async fn new(chain_id: u64) -> Self {
         let client = ProverClient::from_env().await;
 
         info!("Setting up light client proving key...");
@@ -43,6 +50,7 @@ impl MagiZkProver {
             client: Arc::new(client),
             lightclient_pk: Arc::new(lightclient_pk),
             storage_pk: Arc::new(storage_pk),
+            chain_id,
         }
     }
 
@@ -52,6 +60,22 @@ impl MagiZkProver {
         head: u64,
     ) -> Result<Option<SP1ProofWithPublicValues>> {
         let updates = get_updates(client).await;
+        // W4 Cluster B CRIT #23: on every finality-update fetch, re-verify
+        // the upstream consensus RPC is still serving the same chainId we
+        // bootstrapped against. Mid-flight RPC pivots (e.g. operator swap
+        // of `CONSENSUS_RPC` to a sepolia node) would otherwise produce
+        // valid finality updates against the WRONG chain and the prover
+        // would happily commit them with the configured chain_id —
+        // silently siloed because the consensus RPC has no chainId, but
+        // its `chain.chain_id` config field is read at client setup and
+        // baked into `client.config.chain.chain_id`. Compare here.
+        if client.config.chain.chain_id != self.chain_id {
+            anyhow::bail!(
+                "CRIT #23: consensus client chain_id ({}) does not match prover's expected chain_id ({}) — refusing to fetch finality update against wrong chain",
+                client.config.chain.chain_id,
+                self.chain_id,
+            );
+        }
         let finality_update: FinalityUpdate<MainnetConsensusSpec> =
             client.rpc.get_finality_update().await.unwrap();
 
@@ -75,6 +99,10 @@ impl MagiZkProver {
             genesis_root: client.config.chain.genesis_root,
             forks: client.config.forks.clone(),
             contract_storage: vec![],
+            // W4 Cluster B Site 5: thread chainId into the ZK input so the
+            // program (light_client.rs main()) can commit it as part of
+            // ProofOutputs.
+            chain_id: self.chain_id,
         };
 
         let encoded = serde_cbor::to_vec(&inputs).context("Failed to encode proof inputs")?;
